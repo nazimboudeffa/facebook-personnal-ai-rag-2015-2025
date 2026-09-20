@@ -17,7 +17,7 @@ from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import linear_kernel
 
 
-DEFAULT_DATA_PATH = Path("data")
+DEFAULT_JSON_PATH = Path("data")
 DEFAULT_INDEX_PATH = Path("rag_index.pkl")
 
 
@@ -172,24 +172,30 @@ def build_chunks(entries: list[dict[str, Any]]) -> list[Chunk]:
     return chunks
 
 
-def _load_entries_file(json_path: Path) -> list[dict[str, Any]]:
-    with json_path.open("r", encoding="utf-8") as handle:
-        data = json.load(handle)
-    if not isinstance(data, list):
-        raise ValueError(f"Le fichier {json_path} doit contenir une liste d'objets.")
-    return [safe_get_dict(item) for item in data]
+def json_paths(json_path: Path) -> list[Path]:
+    if json_path.is_file():
+        return [json_path]
+    if json_path.is_dir():
+        filtered_paths = sorted(json_path.glob("*_filtered.json"))
+        if filtered_paths:
+            return filtered_paths
+        return sorted(json_path.glob("*.json"))
+    return []
 
 
-def load_entries(path: Path) -> list[dict[str, Any]]:
-    if path.is_dir():
-        files = sorted(path.glob("*.json"))
-        if not files:
-            raise ValueError(f"Aucun fichier JSON trouvé dans {path}.")
-        all_entries: list[dict[str, Any]] = []
-        for file in files:
-            all_entries.extend(_load_entries_file(file))
-        return all_entries
-    return _load_entries_file(path)
+def load_entries(json_path: Path) -> list[dict[str, Any]]:
+    paths = json_paths(json_path)
+    if not paths:
+        raise FileNotFoundError(f"Fichier ou dossier JSON introuvable : {json_path}")
+
+    entries: list[dict[str, Any]] = []
+    for path in paths:
+        with path.open("r", encoding="utf-8") as handle:
+            data = json.load(handle)
+        if not isinstance(data, list):
+            raise ValueError(f"Le fichier JSON doit contenir une liste d'objets : {path}")
+        entries.extend(safe_get_dict(item) for item in data)
+    return entries
 
 
 def build_index(json_path: Path, index_path: Path) -> None:
@@ -222,7 +228,12 @@ def load_index(index_path: Path) -> dict[str, Any]:
         return pickle.load(handle)
 
 
-def retrieve(index_data: dict[str, Any], question: str, top_k: int) -> list[dict[str, Any]]:
+def retrieve(
+    index_data: dict[str, Any],
+    question: str,
+    top_k: int,
+    min_score: float = 0.0,
+) -> list[dict[str, Any]]:
     vectorizer: TfidfVectorizer = index_data["vectorizer"]
     matrix = index_data["matrix"]
     query_vector = vectorizer.transform([repair_text(question)])
@@ -232,7 +243,7 @@ def retrieve(index_data: dict[str, Any], question: str, top_k: int) -> list[dict
     results: list[dict[str, Any]] = []
     for idx in best_indices:
         score = float(scores[idx])
-        if score <= 0:
+        if score <= min_score:
             continue
         chunk = index_data["chunks"][idx]
         results.append({"score": score, **chunk})
@@ -788,12 +799,187 @@ def build_memory(
     )
 
 
+def build_blog_prompt(topic_label: str, words: list[str], contexts: list[dict[str, Any]]) -> str:
+    context_blocks = []
+    for rank, item in enumerate(contexts, start=1):
+        excerpt = excerpt_text(item["text"])
+        if not excerpt:
+            continue
+        block = [
+            f"[Extrait {rank}]",
+            f"Date: {format_iso(item['iso_date'])}",
+            f"Texte: {excerpt}",
+        ]
+        if item["url"]:
+            block.append(f"Lien: {item['url']}")
+        context_blocks.append("\n".join(block))
+
+    if not context_blocks:
+        return ""
+
+    return (
+        "Tu es un blogueur expérimenté qui écrit en français.\n"
+        "À partir des extraits de publications Facebook ci-dessous, rédige un article de blog\n"
+        "structuré autour du thème « {topic} » (mots-clés : {words}).\n\n"
+        "Règles :\n"
+        "- Titre accrocheur en une ligne\n"
+        "- Introduction courte (2-3 phrases)\n"
+        "- 2 à 4 sections avec des titres H2 (## Titre)\n"
+        "- Conclusion ou ouverture\n"
+        "- Ton personnel et authentique, comme si tu parlais de ton vécu\n"
+        "- Ne répète pas les extraits mot pour mot, réinterprète-les\n"
+        "- Longueur : 300 à 600 mots\n"
+        "- Ne mentionne pas que c'est généré à partir de Facebook\n\n"
+        "Extraits de tes publications :\n\n"
+        "{contexts}"
+    ).format(
+        topic=topic_label,
+        words=", ".join(words),
+        contexts="\n\n".join(context_blocks),
+    )
+
+
+def generate_blog_posts(
+    json_path: Path,
+    index_path: Path,
+    output_dir: Path,
+    model: str,
+    n_topics: int,
+    posts_per_theme: int,
+    custom_topics: list[str] | None = None,
+    single: bool = False,
+    min_score: float = 0.01,
+) -> None:
+    entries = load_entries(json_path)
+
+    if not index_path.exists():
+        print(f"Index absent, construction de {index_path} ...", file=sys.stdout)
+        build_index(json_path, index_path)
+    index_data = load_index(index_path)
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    if custom_topics:
+        if single and len(custom_topics) > 1:
+            all_words = []
+            for t in custom_topics:
+                all_words.extend(t.split())
+            topics = [{"words": all_words, "query": " ".join(custom_topics), "share": 0.0}]
+        else:
+            topics = [
+                {"words": topic.split(), "query": topic, "share": 0.0}
+                for topic in custom_topics
+            ]
+    else:
+        topics = compute_topics(entries, n_topics=n_topics)
+        if not topics:
+            print("Aucun thème trouvé.", file=sys.stdout)
+            return
+        if single and len(topics) > 1:
+            all_words = []
+            for t in topics:
+                all_words.extend(t["words"])
+            queries = [t.get("query", " ".join(t["words"][:4])) for t in topics]
+            topics = [{"words": all_words, "query": " ".join(queries), "share": 0.0}]
+
+    generated: list[str] = []
+    for index, topic in enumerate(topics, start=1):
+        label = topic["words"][0] if topic["words"] else "sans_titre"
+        query = topic.get("query", " ".join(topic["words"][:4]))
+
+        print(f"[{index}/{len(topics)}] Récupération des posts pour « {query} » ...", file=sys.stdout)
+        results = retrieve(index_data, query, top_k=posts_per_theme * 5, min_score=min_score)
+
+        seen_posts: set[int] = set()
+        picked: list[dict[str, Any]] = []
+        for item in results:
+            post_id = item["post_id"]
+            if post_id in seen_posts:
+                continue
+            seen_posts.add(post_id)
+            picked.append(item)
+            if len(picked) >= posts_per_theme:
+                break
+
+        if not picked:
+            print(f"  Aucun post trouvé pour « {query} », passage au suivant.", file=sys.stdout)
+            continue
+
+        prompt = build_blog_prompt(label.capitalize(), topic["words"], picked)
+        if not prompt:
+            continue
+
+        print(f"  Génération du blog post avec {model} ...", file=sys.stdout)
+        try:
+            blog_text = ask_ollama(prompt, model=model)
+        except RuntimeError as exc:
+            print(f"  Erreur Ollama : {exc}", file=sys.stdout)
+            continue
+
+        safe_name = re.sub(r"[^\w\-]", "_", label.lower())[:40]
+        date_tag = datetime.now().strftime("%Y%m%d_%H%M%S")
+        safe_model = re.sub(r"[^\w\-]", "_", model.lower())[:20]
+        filename = output_dir / f"{date_tag}_{safe_name}_{safe_model}.md"
+
+        sources_section = ["\n\n---\n\n## Sources\n"]
+        for rank, item in enumerate(picked, start=1):
+            excerpt = excerpt_text(item["text"])
+            source_line = f"{rank}. **{format_iso(item['iso_date'])}**"
+            if item["title"]:
+                source_line += f" — {md_escape(item['title'])}"
+            if item["url"]:
+                source_line += f"  \n   Lien : {item['url']}"
+            if excerpt:
+                source_line += f"\n   > {md_escape(excerpt[:200])}"
+            sources_section.append(source_line)
+
+        sources_json = [
+            {
+                "rank": rank,
+                "post_id": item["post_id"],
+                "date": item["iso_date"],
+                "title": item["title"],
+                "url": item["url"],
+                "media_uri": item.get("media_uri"),
+                "score": item.get("score"),
+                "excerpt": excerpt_text(item["text"])[:300],
+            }
+            for rank, item in enumerate(picked, start=1)
+        ]
+        sources_json = json.dumps(sources_json, ensure_ascii=False, indent=2)
+        sources_yaml_lines = "\n".join(
+            "  " + line for line in sources_json.splitlines()
+        )
+
+        metadata_block = (
+            f"---\n"
+            f"title: \"{label.capitalize()}\"\n"
+            f"theme: {', '.join(topic['words'])}\n"
+            f"share: {topic.get('share', 0) * 100:.1f}%\n"
+            f"source_posts: {len(picked)}\n"
+            f"generated: {datetime.now().isoformat()}\n"
+            f"sources: |\n{sources_yaml_lines}\n"
+            f"---\n\n"
+        )
+        filename.write_text(
+            metadata_block + blog_text + "\n".join(sources_section),
+            encoding="utf-8",
+        )
+
+        generated.append(str(filename))
+        print(f"  → {filename}", file=sys.stdout)
+
+    print(f"\n{len(generated)} blog post(s) généré(s) dans {output_dir}/", file=sys.stdout)
+    for path in generated:
+        print(f"  - {path}", file=sys.stdout)
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="RAG minimal sur un export JSON de posts.")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     build_parser = subparsers.add_parser("build", help="Construit l'index de recherche.")
-    build_parser.add_argument("--json", type=Path, default=DEFAULT_DATA_PATH)
+    build_parser.add_argument("--json", type=Path, default=DEFAULT_JSON_PATH)
     build_parser.add_argument("--index", type=Path, default=DEFAULT_INDEX_PATH)
 
     ask_parser = subparsers.add_parser("ask", help="Pose une question au RAG.")
@@ -806,24 +992,46 @@ def parse_args() -> argparse.Namespace:
     chat_parser = subparsers.add_parser(
         "chat", help="Lance un chatbot interactif sur tes publications."
     )
-    chat_parser.add_argument("--json", type=Path, default=DEFAULT_DATA_PATH)
+    chat_parser.add_argument("--json", type=Path, default=DEFAULT_JSON_PATH)
     chat_parser.add_argument("--index", type=Path, default=DEFAULT_INDEX_PATH)
     chat_parser.add_argument("--top-k", type=int, default=5)
     chat_parser.add_argument("--llm", choices=("none", "ollama"), default="none")
     chat_parser.add_argument("--model", type=str, default="mistral")
 
     stats_parser = subparsers.add_parser("stats", help="Affiche des statistiques sur les publications.")
-    stats_parser.add_argument("--json", type=Path, default=DEFAULT_DATA_PATH)
+    stats_parser.add_argument("--json", type=Path, default=DEFAULT_JSON_PATH)
     stats_parser.add_argument("--top-themes", type=int, default=8, help="Nombre de thèmes LDA à extraire.")
 
     memory_parser = subparsers.add_parser(
         "memory", help="Exporte une mémoire Markdown des posts classés par thème."
     )
-    memory_parser.add_argument("--json", type=Path, default=DEFAULT_DATA_PATH)
+    memory_parser.add_argument("--json", type=Path, default=DEFAULT_JSON_PATH)
     memory_parser.add_argument("--index", type=Path, default=DEFAULT_INDEX_PATH)
     memory_parser.add_argument("--output", type=Path, default=Path("memory.md"))
     memory_parser.add_argument("--top-themes", type=int, default=8, help="Nombre de thèmes LDA à exporter.")
     memory_parser.add_argument("--posts-per-theme", type=int, default=3)
+
+    blog_parser = subparsers.add_parser(
+        "blog", help="Génère des blog posts à partir de tes publications via Ollama."
+    )
+    blog_parser.add_argument("--json", type=Path, default=DEFAULT_JSON_PATH)
+    blog_parser.add_argument("--index", type=Path, default=DEFAULT_INDEX_PATH)
+    blog_parser.add_argument("--output-dir", type=Path, default=Path("blog_posts"))
+    blog_parser.add_argument("--model", type=str, default="mistral")
+    blog_parser.add_argument("--top-themes", type=int, default=5, help="Nombre de thèmes à transformer en articles.")
+    blog_parser.add_argument("--posts-per-theme", type=int, default=4, help="Nombre de posts par thème pour alimenter le contexte.")
+    blog_parser.add_argument(
+        "--topics", nargs="*", default=None,
+        help="Thèmes personnalisés (au lieu de la détection LDA). Ex: --topics 'intelligence artificielle' 'crypto'",
+    )
+    blog_parser.add_argument(
+        "--single", action="store_true",
+        help="Fusionne tous les topics en un seul article.",
+    )
+    blog_parser.add_argument(
+        "--min-score", type=float, default=0.01,
+        help="Score TF-IDF minimum pour inclure un post (défaut : 0.01).",
+    )
 
     return parser.parse_args()
 
@@ -850,6 +1058,19 @@ def main() -> None:
     if args.command == "memory":
         entries = load_entries(args.json)
         build_memory(entries, args.index, args.output, args.top_themes, args.posts_per_theme, args.json)
+        return
+    if args.command == "blog":
+        generate_blog_posts(
+            json_path=args.json,
+            index_path=args.index,
+            output_dir=args.output_dir,
+            model=args.model,
+            n_topics=args.top_themes,
+            posts_per_theme=args.posts_per_theme,
+            custom_topics=args.topics,
+            single=args.single,
+            min_score=args.min_score,
+        )
         return
     raise ValueError(f"Commande inconnue: {args.command}")
 
