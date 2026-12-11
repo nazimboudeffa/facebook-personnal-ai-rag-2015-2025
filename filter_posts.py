@@ -1,4 +1,4 @@
-"""Filtre les publications Facebook : suppression et remplacement d'éléments sensibles.
+﻿"""Filtre les publications Facebook : suppression et remplacement d'éléments sensibles.
 
 Les règles sont lues depuis filter_rules.txt.
 """
@@ -6,6 +6,7 @@ Les règles sont lues depuis filter_rules.txt.
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import json
 import re
 import sys
@@ -35,7 +36,13 @@ def load_rules(rules_path: Path) -> tuple[list[re.Pattern], list[re.Pattern]]:
         if current_section is None:
             continue
 
-        line = line.encode("utf-8").decode("unicode_escape")
+        # Ne décode que les échappements \uXXXX : un texte déjà encodé en UTF-8
+        # (ex. "é") doit rester intact, sinon la règle devient "Ã©".
+        line = re.sub(
+            r"\\u([0-9a-fA-F]{4})",
+            lambda match: chr(int(match.group(1), 16)),
+            line,
+        )
         pattern = re.compile(re.escape(line), re.IGNORECASE)
         if current_section == "delete":
             delete_patterns.append(pattern)
@@ -48,7 +55,9 @@ def load_rules(rules_path: Path) -> tuple[list[re.Pattern], list[re.Pattern]]:
 # ── Filtrage ──────────────────────────────────────────────────────────────────
 
 _IPV4_RE = re.compile(r"\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b")
-_IPV6_RE = re.compile(r"\b[0-9a-fA-F]{0,4}(?::[0-9a-fA-F]{0,4}){2,7}\b")
+_IPV6_CANDIDATE_RE = re.compile(
+    r"(?<![0-9a-fA-F:])(?:[0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F]{0,4}(?![0-9a-fA-F:])"
+)
 _MENTION_RE = re.compile(r"@\[[^\]]*\]")
 
 
@@ -57,12 +66,25 @@ def _should_delete(entry: dict, delete_patterns: list[re.Pattern]) -> bool:
     return any(p.search(title) for p in delete_patterns)
 
 
+def _redact_ipv6(value: str) -> str:
+    """Ne remplace que les vraies adresses IPv6 (pas les heures type 12:34:56)."""
+
+    def replace(match: re.Match[str]) -> str:
+        try:
+            ipaddress.IPv6Address(match.group(0))
+        except ValueError:
+            return match.group(0)
+        return "xxxxx"
+
+    return _IPV6_CANDIDATE_RE.sub(replace, value)
+
+
 def _redact_string(value: str, replace_patterns: list[re.Pattern]) -> str:
     result = _MENTION_RE.sub("xxxxx", value)
     for pattern in replace_patterns:
         result = pattern.sub("xxxxx", result)
     result = _IPV4_RE.sub("xxxxx", result)
-    result = _IPV6_RE.sub("xxxxx", result)
+    result = _redact_ipv6(result)
     return result
 
 

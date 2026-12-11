@@ -1,15 +1,22 @@
 # RAG Python sur ton export JSON
 
-Ce mini-projet construit un index local a partir de `your_posts__check_ins__photos_and_videos_1.json` puis permet de poser des questions dessus.
+Ce mini-projet construit un index local ? partir de tes exports Facebook JSON puis permet de poser des questions dessus.
+
+Les donn?es brutes vivent dans le dossier `data/` (ignor? par git pour les nouveaux fichiers). Ce d?p?t peut contenir plusieurs exports (ex. `..._1.json` ? `..._6.json`).
+
+```
+data/
+??? your_posts__check_ins__photos_and_videos_1.json            ? export brut
+??? your_posts__check_ins__photos_and_videos_1_filtered.json   ? apr?s filtrage
+??? ...
+```
 
 Le pipeline fait 4 choses:
 
-1. charge le JSON
+1. charge le(s) JSON
 2. extrait les vrais textes utiles (`post`, `description`, `title`, `url`, `name`)
-3. repare une partie du texte mal encode (`partagÃ©` -> `partage`/`partagee` corrige selon le contenu)
-4. cree un index TF-IDF pour faire la recherche semantique de base
-
-Une documentation complète est disponible dans le dossier [doc/](doc/) : présentation du projet, technologies utilisées, architecture et guide d'utilisation.
+3. r?pare une partie du texte mal encod? (`partag??` -> `partag?`/`partag?e` corrig? selon le contenu)
+4. cr?e un index TF-IDF pour faire la recherche s?mantique de base
 
 ## Installation
 
@@ -19,13 +26,48 @@ python -m venv .venv
 pip install -r requirements.txt
 ```
 
+## Filtrer les donn?es
+
+```powershell
+python filter_posts.py
+```
+
+Par d?faut, le script traite tous les fichiers `*.json` du dossier `data/` (en ignorant les `*_filtered.json`) et ?crit un fichier `*_filtered.json` ? c?t? de chaque export.
+
+Le script lit les r?gles depuis `filter_rules.txt` :
+
+```ini
+# Supprime le POST si le titre matche (insensible ? la casse)
+[delete]
+a \u00c3\u00a9crit sur le profil de
+a ?crit sur le profil de
+
+# Remplace la cha?ne par xxxxx (insensible ? la casse)
+# Les @[...] sont toujours remplac?s automatiquement
+[replace]
+Salim Benfarhat
+```
+
+Les commentaires (`#`) et lignes vides sont ignor?s. Les remplacements s'appliquent r?cursivement ? toutes les valeurs du JSON (titres, descriptions, m?tadonn?es EXIF, etc.), et les adresses IP/IPv6 sont masqu?es (sans toucher aux heures comme `12:34:56`).
+
+```powershell
+python filter_posts.py --json data/mon_export.json
+python filter_posts.py --rules mon_autre_fichier.txt
+```
+
 ## Construire l'index
 
 ```powershell
 python rag_posts.py build
 ```
 
-Tu obtiendras un fichier `rag_index.pkl`.
+Tu obtiendras un fichier `rag_index.pkl`. Par d?faut, `--json data` charge le dossier `data/` : s'il existe des fichiers `*_filtered.json`, ils sont utilis?s en priorit?, sinon tous les `*.json` bruts sont charg?s.
+
+Pour cibler un fichier pr?cis :
+
+```powershell
+python rag_posts.py build --json data/your_posts__check_ins__photos_and_videos_1_filtered.json
+```
 
 ## Statistiques des publications
 
@@ -33,17 +75,17 @@ Tu obtiendras un fichier `rag_index.pkl`.
 python rag_posts.py stats
 ```
 
-Affiche une vue d'ensemble (total, période, texte/média/liens), l'activité par mois, les types de publications, les thèmes récurrents (extraits par un modèle LDA) et les domaines les plus partagés.
+Affiche une vue d'ensemble (total, p?riode, texte/m?dia/liens), l'activit? par mois, les types de publications, les th?mes r?currents (extraits par un mod?le LDA) et les domaines les plus partag?s.
 
-Tu peux ajuster le nombre de thèmes avec `--top-themes` (8 par défaut).
+Tu peux ajuster le nombre de th?mes avec `--top-themes` (8 par d?faut).
 
-## Exporter une "mémoire" en Markdown
+## Exporter une "m?moire" en Markdown
 
 ```powershell
 python rag_posts.py memory
 ```
 
-Génère `memory.md` : pour chaque thème récurrent, les posts les plus représentatifs avec leur date, type, lien et extrait. Options utiles :
+G?n?re `memory.md` : pour chaque th?me r?current, les posts les plus repr?sentatifs avec leur date, type, lien et extrait. Options utiles :
 
 ```powershell
 python rag_posts.py memory --top-themes 12 --posts-per-theme 5 --output mes_souvenirs.md
@@ -51,19 +93,47 @@ python rag_posts.py memory --top-themes 12 --posts-per-theme 5 --output mes_souv
 
 Si l'index `rag_index.pkl` est absent, il sera construit automatiquement.
 
+## G?n?rer des blog posts
+
+```powershell
+python rag_posts.py blog
+```
+
+G?n?re des articles de blog en Markdown ? partir de tes publications Facebook via Ollama. Le script d?tecte automatiquement les th?mes r?currents (LDA), r?cup?re les posts associ?s, puis demande ? Ollama de r?diger un article structur? pour chaque th?me.
+
+Articles export?s dans le dossier `blog_posts/`. Exemples :
+
+```powershell
+python rag_posts.py blog --model gemma4:e2b
+python rag_posts.py blog --topics "intelligence artificielle" "cybers?curit?" "trading" --model gemma4:e2b
+python rag_posts.py blog --topics "intelligence artificielle" "cybers?curit?" "trading" --single --model gemma4:e2b
+```
+
+Options :
+
+```
+--model <nom>            mod?le Ollama (d?faut : gemma4:e2b)
+--top-themes <n>         nombre de th?mes ? transformer en articles (d?faut : 5)
+--posts-per-theme <n>    nombre de posts r?cup?r?s par th?me (d?faut : 4)
+--output-dir <dossier>   dossier de sortie (d?faut : blog_posts/)
+--topics <t1> <t2> ...   th?mes personnalis?s (d?sactive la d?tection LDA)
+--single                 fusionne tous les topics en un seul article
+--min-score <n>          score TF-IDF minimum pour inclure un post (d?faut : 0.01)
+```
+
 ## Chatbot interactif
 
 ```powershell
 python rag_posts.py chat
 ```
 
-Pose des questions en continu sur tes publications. Sans Ollama, il affiche les passages les plus pertinents ; avec Ollama, il genere une vraie reponse en francais. Si l'index `rag_index.pkl` est absent, il est construit automatiquement.
+Pose des questions en continu sur tes publications. Sans Ollama, il affiche les passages les plus pertinents ; avec Ollama, il g?n?re une vraie r?ponse en fran?ais. Si l'index `rag_index.pkl` est absent, il est construit automatiquement.
 
 Commandes disponibles dans le chat :
 
 ```
 /llm ollama|none     active ou coupe la generation par Ollama
-/model <nom>         choisit le modele Ollama (ex: gemma4)
+/model <nom>         choisit le modele Ollama (ex: gemma4:e2b)
 /top-k <n>           nombre de contextes recuperes
 /sources on|off      affiche ou masque les sources apres la reponse
 /clear               efface l'historique de conversation
@@ -74,7 +144,7 @@ Commandes disponibles dans le chat :
 Exemple de session :
 
 ```powershell
-python rag_posts.py chat --llm ollama --model gemma4
+python rag_posts.py chat --llm ollama --model gemma4:e2b
 > Quels sujets je partage le plus souvent ?
 > Et entre 2023 et 2024 ?
 > /sources off
@@ -91,14 +161,14 @@ Cette commande renvoie les passages les plus pertinents avec leur score.
 
 ## Poser une question avec Ollama
 
-Si tu veux un vrai comportement RAG complet (retrieval + generation), installe Ollama puis lance un modele local, par exemple:
+Si tu veux un vrai comportement RAG complet (retrieval + generation), installe Ollama puis lance un mod?le local, par exemple:
 
 ```powershell
-ollama pull gemma4
-python rag_posts.py ask "Quels posts parlent d'Ollama ?" --llm ollama --model gemma4
+ollama pull gemma4:e2b
+python rag_posts.py ask "Quels posts parlent d'Ollama ?" --llm ollama --model gemma4:e2b
 ```
 
-Le script enverra les meilleurs extraits a Ollama pour generer une reponse en francais.
+Le script enverra les meilleurs extraits ? Ollama pour g?n?rer une r?ponse en fran?ais.
 
 ## Exemples de questions
 
@@ -122,8 +192,13 @@ python rag_posts.py ask "Quels themes je mentionne entre 2023 et 2024 ?" --llm o
 python rag_posts.py ask "Fais-moi un resume de ce que je publie le plus souvent" --llm ollama
 ```
 
+```powershell
+python rag_posts.py blog --model gemma4:e2b --top-themes 8
+python rag_posts.py blog --topics "IA locale" "s?curit?" "open source" --model gemma4:e2b
+```
+
 ## Limites actuelles
 
 - L'index utilise TF-IDF, donc ce n'est pas aussi fort que des embeddings modernes.
-- Les images ne sont pas analysees; seul leur texte associe est utilise.
-- Si tu veux une meilleure qualite, l'etape suivante est de remplacer TF-IDF par des embeddings (`sentence-transformers` ou `bge-small`) et de garder la meme structure de code.
+- Les images ne sont pas analys?es; seul leur texte associ? est utilis?.
+- Si tu veux une meilleure qualit?, l'?tape suivante est de remplacer TF-IDF par des embeddings (`sentence-transformers` ou `bge-small`) et de garder la m?me structure de code.

@@ -19,6 +19,7 @@ from sklearn.metrics.pairwise import linear_kernel
 
 DEFAULT_JSON_PATH = Path("data")
 DEFAULT_INDEX_PATH = Path("rag_index.pkl")
+DEFAULT_MODEL = "gemma4:e2b"
 
 
 @dataclass
@@ -897,19 +898,25 @@ def generate_blog_posts(
             if post_id in seen_posts:
                 continue
             seen_posts.add(post_id)
+            # Les partages de liens n'ont parfois qu'un titre et une URL :
+            # build_blog_prompt ignore ces extraits, donc on ne les retient pas.
+            if not excerpt_text(item["text"]):
+                continue
             picked.append(item)
             if len(picked) >= posts_per_theme:
                 break
 
         if not picked:
-            print(f"  Aucun post trouvé pour « {query} », passage au suivant.", file=sys.stdout)
+            print(f"  Aucun post trouv? pour ? {query} ?, passage au suivant.", file=sys.stdout)
             continue
 
         prompt = build_blog_prompt(label.capitalize(), topic["words"], picked)
         if not prompt:
+            print(f"  Aucun extrait textuel exploitable pour ? {query} ?, passage au suivant.", file=sys.stdout)
             continue
 
-        print(f"  Génération du blog post avec {model} ...", file=sys.stdout)
+        print(f"  G?n?ration du blog post avec {model} ...", file=sys.stdout)
+
         try:
             blog_text = ask_ollama(prompt, model=model)
         except RuntimeError as exc:

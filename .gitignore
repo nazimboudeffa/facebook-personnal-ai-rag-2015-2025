@@ -9,3 +9,7 @@ env/
 
 rag_index.pkl
 memory.md
+
+# Donn?es Facebook : garder uniquement les exports filtr?s
+data/*
+!data/*_filtered.json
